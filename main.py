@@ -48,7 +48,13 @@ SOURCE_CHANNEL = "newsacmilan"
 SOURCE_PREFIX = "https://t.me/newsacmilan/"
 SOURCE_DB_SETTING = "seeded_newsacmilan_v1"
 WATERMARK_SETTING = "newsacmilan_last_post_id"
-CHANNEL_SIGNATURE = "🇮🇹 @acmilannews_uzb ❤️🖤"
+CHANNEL_SIGNATURE = "🇮🇹 @acmilannews_uzb ❤️🖤"  # Legacy footer for queued drafts.
+CHANNEL_FOOTER_TEXT = "Telegram | Bizning guruh"
+CHANNEL_FOOTER_HTML = (
+    '<a href="https://t.me/acmilannews_uzb">Telegram</a>'
+    ' | '
+    '<a href="https://t.me/MilanUzbFan">Bizning guruh</a>'
+)
 CHECK_SECONDS = 60 * 60
 MAX_UTF16 = 1000
 MAX_BACKFILL_PAGES = 12
@@ -444,10 +450,10 @@ def caption_text(story: str, emoji: str = "⚽") -> str:
         raise ValueError("source_url_or_attribution_remains")
     if not re.match(r"^[⚽🔴⚫🏆📌🗣️🚨🔥🎯💬🇮🇹❤️🖤]", story):
         story = f"{emoji} {story}"
-    visible = f"{story}\n\n{CHANNEL_SIGNATURE}"
+    visible = f"{story}\n\n{CHANNEL_FOOTER_TEXT}"
     if utf16_units(visible) > MAX_UTF16:
         raise ValueError("post_exceeds_1000_UTF16_units")
-    return f"{html.escape(story)}\n\n{html.escape(CHANNEL_SIGNATURE)}"
+    return f"{html.escape(story)}\n\n{CHANNEL_FOOTER_HTML}"
 
 
 class TranslationFailure(RuntimeError):
@@ -473,251 +479,4 @@ async def _json_completion(client: AsyncOpenAI, prompt: dict) -> dict:
                         "kanal nomi va imzo yozmang. Post bevosita yangilik bilan boshlansin; "
                         "1-3 mazmunli emoji va qisqa xatboshilar bo'lsin. "
                         "Faqat JSON: {\"post\":\"...\",\"emoji\":\"⚽\"}. "
-                        "Post odatda 150-800 belgi; tugallangan gaplar, "
-                        "butun post imzo bilan 1000 UTF-16 birlikdan kam. "
-                        "Juda qisqa xabarga sun'iy tafsilot kiritmang."
-                    )},
-                    {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
-                ],
-            )
-            choice = response.choices[0]
-            if getattr(choice, "finish_reason", "stop") != "stop":
-                raise ValueError("incomplete_editorial_response")
-            obj = json.loads(choice.message.content or "")
-            if not isinstance(obj, dict):
-                raise ValueError("editorial_output_is_not_object")
-            return obj
-        except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            retryable = isinstance(exc, (ValueError, APIConnectionError, RateLimitError)) or (
-                isinstance(exc, APIStatusError) and isinstance(status, int) and status >= 500
-            )
-            log.warning("EDITORIAL_API_ERROR | type=%s | attempt=%d", type(exc).__name__, attempt + 1)
-            if attempt or not retryable:
-                raise TranslationFailure("editorial_api_unavailable") from None
-            await asyncio.sleep(1)
-    raise TranslationFailure("editorial_api_unavailable")
-
-
-async def translate(client: AsyncOpenAI | None, item: News) -> str:
-    if client is None:
-        raise TranslationFailure("OPENAI_API_KEY_missing")
-    if not item.summary:
-        raise TranslationFailure("source_post_is_empty")
-    feedback: list[str] = []
-    for attempt in range(3):
-        result = await _json_completion(client, {
-            "original_post_russian": item.summary,
-            "local_validation_feedback": feedback,
-            "important": "Do not add a title or source attribution; keep all material new details.",
-        })
-        content = result.get("post")
-        emoji = result.get("emoji") or "⚽"
-        if not isinstance(content, str):
-            feedback = ["JSON post matni string bo'lishi shart"]
-            continue
-        try:
-            return caption_text(content, emoji if emoji in {"⚽", "🔴", "⚫", "🏆", "📌", "🗣️", "🚨", "🔥", "🎯", "💬"} else "⚽")
-        except ValueError as exc:
-            feedback = [str(exc), "Mazmun va muhim ismlar/raqamlar saqlangan holda boshqatdan yozing."]
-            log.warning("EDITORIAL_REWRITE | reason=%s | attempt=%d | post_id=%d",
-                        str(exc), attempt + 1, post_number(item.url))
-    raise TranslationFailure("editorial_validation_failed_after_three_attempts")
-
-
-def photo_bytes(url: str | None) -> bytes | None:
-    if not url or not _safe_media(url):
-        return None
-    try:
-        # Response redirects are not followed to arbitrary hosts.
-        with requests.get(url, headers=HEADERS, timeout=HTTP_TIMEOUT, stream=True,
-                          allow_redirects=False) as response:
-            if response.status_code != 200 or not response.headers.get("Content-Type", "").lower().startswith("image/"):
-                return None
-            raw = bytearray()
-            for chunk in response.iter_content(chunk_size=65536):
-                raw.extend(chunk)
-                if len(raw) > 12_000_000:
-                    return None
-        with Image.open(io.BytesIO(raw)) as im:
-            if im.width < 200 or im.height < 150 or im.width * im.height > 20_000_000:
-                return None
-            rgb = ImageOps.exif_transpose(im).convert("RGB")
-            rgb.thumbnail((1600, 1600))
-            output = io.BytesIO()
-            rgb.save(output, format="JPEG", quality=85, optimize=True)
-            return output.getvalue()
-    except (requests.RequestException, UnidentifiedImageError,
-            Image.DecompressionBombError, OSError, ValueError):
-        return None
-
-
-async def send_post(bot: Bot, caption: str, photo: bytes | None) -> int:
-    if photo is not None:
-        try:
-            stream = io.BytesIO(photo)
-            stream.name = "newsacmilan_photo.jpg"
-            message = await bot.send_photo(chat_id=CHAT_ID, photo=stream,
-                                           caption=caption, parse_mode="HTML",
-                                           read_timeout=40, write_timeout=40)
-            return message.message_id
-        except BadRequest as exc:
-            # Only explicit photo rejection permits fallback. Timeouts are ambiguous.
-            reason = str(exc).lower()
-            if not any(phrase in reason for phrase in (
-                "photo_invalid", "image_process_failed", "photo_ext_invalid",
-                "photo_content_type_invalid", "photo_invalid_dimensions",
-                "file must be non-empty", "wrong file identifier",
-            )):
-                raise
-    msg = await bot.send_message(chat_id=CHAT_ID, text=caption,
-                                 parse_mode="HTML", disable_web_page_preview=True,
-                                 read_timeout=40, write_timeout=40)
-    return msg.message_id
-
-
-async def process_one(bot: Bot, client: AsyncOpenAI | None,
-                      db: sqlite3.Connection, item: News) -> bool:
-    if not claim_news(db, item):
-        return False
-    sending = False
-    try:
-        row = db.execute("SELECT draft_html,image_url FROM mn_news_queue WHERE url=?",
-                         (item.url,)).fetchone()
-        if row["draft_html"]:
-            caption = row["draft_html"]
-        else:
-            caption = await translate(client, item)
-            db.execute("UPDATE mn_news_queue SET draft_html=? WHERE url=?", (caption, item.url))
-            db.commit()
-        if DRY_RUN:
-            retry_news(db, item, "dry_run_no_delivery")
-            log.info("DRY_RUN | preview_only | post_id=%d | caption_utf16=%d",
-                     post_number(item.url), utf16_units(BeautifulSoup(caption, "html.parser").get_text()))
-            return False
-        picture = await asyncio.to_thread(photo_bytes, row["image_url"])
-        db.execute("UPDATE mn_news_queue SET status='sending' WHERE url=?", (item.url,))
-        db.commit()
-        sending = True
-        sent_id = await send_post(bot, caption, picture)
-        db.execute("""UPDATE mn_news_queue SET status='sent',message_id=?,last_error=NULL,
-                    next_attempt_at=NULL WHERE url=?""", (sent_id, item.url))
-        db.commit()
-        log.info("POSTED | post_id=%d | message_id=%d | photo=%s",
-                 post_number(item.url), sent_id, bool(picture))
-        return True
-    except RetryAfter as exc:
-        delay = exc.retry_after
-        seconds = delay.total_seconds() if isinstance(delay, timedelta) else float(delay)
-        retry_news(db, item, "telegram_rate_limit", max(CHECK_SECONDS, int(seconds)))
-    except (Forbidden, BadRequest) as exc:
-        retry_news(db, item, type(exc).__name__)
-        log.warning("TELEGRAM_REJECTED | type=%s | post_id=%d",
-                    type(exc).__name__, post_number(item.url))
-    except asyncio.CancelledError:
-        if sending:
-            delivery_unknown(db, item, "cancelled_during_delivery")
-        else:
-            retry_news(db, item, "cancelled_before_delivery", 0)
-        raise
-    except Exception as exc:
-        if sending:
-            delivery_unknown(db, item, type(exc).__name__)
-        else:
-            retry_news(db, item, type(exc).__name__)
-            log.warning("POST_RETRY | reason=%s | post_id=%d",
-                        type(exc).__name__, post_number(item.url))
-    return False
-
-
-async def poll_news(db: sqlite3.Connection) -> tuple[int, int]:
-    current = get_setting(db, WATERMARK_SETTING)
-    watermark = int(current) if current else None
-    try:
-        posts = await asyncio.to_thread(fetch_posts, watermark)
-        added, duplicates, seeded = save_posts(db, posts)
-        log.info("SOURCE_POLL_COMPLETE | found=%d | new=%d | duplicates=%d | seeded=%d | interval=%d",
-                 len(posts), added, duplicates, seeded, CHECK_SECONDS)
-        return len(posts), added
-    except (SourceUnavailable, sqlite3.DatabaseError, ValueError) as exc:
-        log.warning("SOURCE_POLL_FAILED | reason=%s | old_history_intact=true",
-                    type(exc).__name__)
-        return 0, 0
-
-
-async def process_pending(bot: Bot, client: AsyncOpenAI | None, db: sqlite3.Connection) -> int:
-    sent = 0
-    for item in pending_news(db):
-        sent += bool(await process_one(bot, client, db, item))
-        await asyncio.sleep(0.6)
-    row = db.execute("""SELECT COUNT(*) FROM mn_news_queue WHERE status='pending' AND url LIKE ?""",
-                     (SOURCE_PREFIX + "%",)).fetchone()
-    log.info("DELIVERY_PASS_COMPLETE | posted=%d | pending=%d", sent, row[0])
-    return sent
-
-
-async def rss_poll_loop(db: sqlite3.Connection, wakeup: asyncio.Event) -> None:
-    next_tick = time.monotonic()
-    while True:
-        await poll_news(db)
-        wakeup.set()
-        next_tick += CHECK_SECONDS
-        now = time.monotonic()
-        if next_tick <= now:
-            next_tick += (int((now - next_tick) / CHECK_SECONDS) + 1) * CHECK_SECONDS
-        await asyncio.sleep(max(0, next_tick - time.monotonic()))
-
-
-async def delivery_loop(bot: Bot, client: AsyncOpenAI | None,
-                        db: sqlite3.Connection, wakeup: asyncio.Event) -> None:
-    while True:
-        wakeup.clear()
-        try:
-            await process_pending(bot, client, db)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log.error("DELIVERY_PASS_ERROR | type=%s | loop_continues=true", type(exc).__name__)
-        try:
-            await asyncio.wait_for(wakeup.wait(), timeout=60)
-        except asyncio.TimeoutError:
-            pass
-
-
-async def main() -> None:
-    if Bot is None or AsyncOpenAI is None:
-        raise RuntimeError("Dependencies missing; pip install -r requirements.txt")
-    if not BOT_TOKEN or not CHAT_ID:
-        raise RuntimeError("BOT_TOKEN or CHAT_ID missing from Render Environment")
-    if not OPENAI_API_KEY:
-        log.warning("OPENAI_API_KEY missing: automatic Uzbek translation is blocked")
-    if DRY_RUN:
-        log.warning("DRY_RUN=true: all Telegram sending disabled")
-    lock = acquire_lock()
-    db = open_database()
-    recover_inflight(db)
-    client = AsyncOpenAI(api_key=OPENAI_API_KEY, timeout=45, max_retries=0) if OPENAI_API_KEY else None
-    log.info("START | version=%s | SOURCE=%s | CHECK_SECONDS=%d | CHANNEL=%s",
-             VERSION, SOURCE_URL, CHECK_SECONDS, CHAT_ID)
-    tasks: list[asyncio.Task] = []
-    try:
-        async with Bot(token=BOT_TOKEN) as bot:
-            wakeup = asyncio.Event()
-            tasks = [
-                asyncio.create_task(rss_poll_loop(db, wakeup), name="telegram-source-poll"),
-                asyncio.create_task(delivery_loop(bot, client, db, wakeup), name="telegram-post-delivery"),
-            ]
-            await asyncio.gather(*tasks)
-    finally:
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        if client:
-            await client.close()
-        db.close()
-        lock.close()
-
-
-if __name__ == "__main__":
-    asyncio.run(main())
+     
