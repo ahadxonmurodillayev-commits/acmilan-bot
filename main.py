@@ -49,11 +49,21 @@ SOURCE_PREFIX = "https://t.me/newsacmilan/"
 SOURCE_DB_SETTING = "seeded_newsacmilan_v1"
 WATERMARK_SETTING = "newsacmilan_last_post_id"
 CHANNEL_SIGNATURE = "🇮🇹 @acmilannews_uzb ❤️🖤"  # Legacy footer for queued drafts.
-CHANNEL_FOOTER_TEXT = "Telegram | Bizning guruh"
-CHANNEL_FOOTER_HTML = (
+LEGACY_CHANNEL_FOOTER_HTML = (
     '<a href="https://t.me/acmilannews_uzb">Telegram</a>'
     ' | '
     '<a href="https://t.me/MilanUzbFan">Bizning guruh</a>'
+)
+LEGACY_PLANE_FOOTER_HTML = (
+    '<a href="https://t.me/acmilannews_uzb">✈️ Telegram</a>'
+    ' | '
+    '<a href="https://t.me/MilanUzbFan">💬 Bizning guruh</a>'
+)
+CHANNEL_FOOTER_TEXT = "🔴⚫ Telegram | 💬 Bizning guruh"
+CHANNEL_FOOTER_HTML = (
+    '<a href="https://t.me/acmilannews_uzb">🔴⚫ Telegram</a>'
+    ' | '
+    '<a href="https://t.me/MilanUzbFan">💬 Bizning guruh</a>'
 )
 CHECK_SECONDS = 60 * 60
 MAX_UTF16 = 1000
@@ -561,15 +571,17 @@ def photo_bytes(url: str | None) -> bytes | None:
 def ensure_channel_footer(caption: str) -> str:
     """Upgrade queued legacy drafts and add the same clickable footer to all posts."""
     caption = caption.strip()
-    old_footer = html.escape(CHANNEL_SIGNATURE)
-    if caption.endswith(old_footer):
-        caption = caption[:-len(old_footer)].rstrip()
+    for old_footer in (html.escape(CHANNEL_SIGNATURE), LEGACY_CHANNEL_FOOTER_HTML, LEGACY_PLANE_FOOTER_HTML):
+        if caption.endswith(old_footer):
+            caption = caption[:-len(old_footer)].rstrip()
+            break
     if not caption.endswith(CHANNEL_FOOTER_HTML):
         caption = f"{caption}\n\n{CHANNEL_FOOTER_HTML}"
-    # Telegram photo captions have a 1024 UTF-16 character limit after parsing.
+    # Keep the 1000-unit limit for newly generated drafts. Existing queued
+    # drafts may grow slightly when the old footer is replaced (Telegram allows 1024).
     rendered = BeautifulSoup(caption, "html.parser").get_text()
-    if utf16_units(rendered) > MAX_UTF16:
-        raise ValueError("post_exceeds_1000_UTF16_units_with_footer")
+    if utf16_units(rendered) > 1024:
+        raise ValueError("post_exceeds_1024_UTF16_units_with_footer")
     return caption
 
 
@@ -743,3 +755,4 @@ async def main() -> None:
 
 if __name__ == "__main__":
     asyncio.run(main())
+
